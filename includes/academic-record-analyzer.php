@@ -1276,8 +1276,16 @@ function extractDeterministicSummary(string $rows): array
 
                 if ($inlineValue !== null) {
                     $value = $parseValue($field, $inlineValue);
-                } elseif (isset($columns[$index + 1])) {
-                    $value = $parseValue($field, ltrim($columns[$index + 1], ': '));
+                } else {
+                    // The PDF may place the colon in its own fragment: Remain Hrs | : | 48.
+                    $valueIndex = $index + 1;
+                    if (($columns[$valueIndex] ?? null) === ':') {
+                        $valueIndex++;
+                    }
+
+                    if (isset($columns[$valueIndex])) {
+                        $value = $parseValue($field, ltrim($columns[$valueIndex], ': '));
+                    }
                 }
 
                 if ($value !== null) {
