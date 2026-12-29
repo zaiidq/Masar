@@ -9,7 +9,7 @@ require_once __DIR__ . '/gemini-client.php';
  * Bump this whenever the prompt or schema below changes.
  * Stored per record so past analyses stay explainable.
  */
-const MASAR_PROMPT_VERSION = 'v7';
+const MASAR_PROMPT_VERSION = 'v8';
 
 /**
  * Instructions given to the model on every analysis.
@@ -134,9 +134,9 @@ Assign completion_state using these rules:
 If a course has both a current-semester marker and a Pass result,
 treat it as completed.
 
-A specific entry in the "Incomplete Courses" section should be treated as
-more specific than the general course-plan row when the two contain
-different details.
+An older failed attempt, including one under "Incomplete Courses", does
+not cancel a later pass. Treat "Not Calculated Out Of Plan" as history,
+not as a list of courses eligible for registration.
 
 Do not silently invent a resolution when the Academic Record itself is
 ambiguous.
@@ -474,10 +474,16 @@ function normaliseCourseCode(string $code): string
 
 function extractDeterministicCourseFacts(string $rows): array
 {
+    // Join only a wrapped parenthesised list of course codes.
+    $rows = preg_replace_callback(
+        '/\(\s*A?\d{7}(?:\s*&\s*A?\d{7})+\s*\)/i',
+        static fn (array $m): string => preg_replace('/\s+/', ' ', $m[0]),
+        $rows
+    );
     $facts = [];
     $lines = preg_split('/\R/u', $rows) ?: [];
 
-    $inIncompleteCourses = false;
+    $section = 'main_table';
     $pendingPrerequisites = [];
 
     foreach ($lines as $line) {
@@ -487,8 +493,18 @@ function extractDeterministicCourseFacts(string $rows): array
             continue;
         }
 
-        if (stripos($line, 'Incomplete Courses') !== false) {
-            $inIncompleteCourses = true;
+        // A page break may repeat a heading. Only a section heading changes scope.
+        $heading = preg_replace('/[\s|]+/', ' ', $line);
+        if (preg_match('/^Not Calculated Out Of Plan\b/i', $heading)) {
+            $section = 'out_of_plan';
+        } elseif (preg_match('/^Incomplete Courses\b/i', $heading)) {
+            $section = 'incomplete_courses';
+        } elseif (preg_match('/^(University|Faculty|Major|Supportive|Orientation) Requirements?\b/i', $heading)) {
+            $section = 'main_table';
+        } else {
+            $heading = null;
+        }
+        if ($heading !== null) {
             $pendingPrerequisites = [];
             continue;
         }
@@ -593,9 +609,11 @@ $prerequisites =
 
         $creditHours = null;
 
-        foreach ($columns as $column) {
+        foreach ($columns as $pos => $column) {
             if (preg_match('/^[1-6]$/', $column)) {
-                $creditHours = (int) $column;
+                // In "Programming | 1 | 3", the second number is the credit cell.
+                $next = $columns[$pos + 1] ?? '';
+                $creditHours = (int) (preg_match('/^[1-6]$/', $next) ? $next : $column);
                 break;
             }
         }
@@ -634,11 +652,11 @@ $prerequisites =
 
         $result = 'none';
 
-        if (preg_match('/\bExempted\b/i', $line)) {
+        if (preg_match('/(?:^|\|)\s*Exempted\s*(?:\||$)/i', $line)) {
             $result = 'exempted';
-        } elseif (preg_match('/\bPass\b/i', $line)) {
+        } elseif (preg_match('/(?:^|\|)\s*Pass\s*(?:\||$)/i', $line)) {
             $result = 'pass';
-        } elseif (preg_match('/\bFail\b/i', $line)) {
+        } elseif (preg_match('/(?:^|\|)\s*Fail\s*(?:\||$)/i', $line)) {
             $result = 'fail';
         }
 
@@ -648,25 +666,20 @@ $prerequisites =
                 $line
             ) === 1;
 
-        if ($inIncompleteCourses) {
+        if ($section === 'incomplete_courses' && !in_array($result, ['pass', 'exempted'], true)) {
             $result = 'incomplete';
             $completionState = 'failed';
-            $source = 'incomplete_courses';
         } elseif (
             $result === 'pass'
             || $result === 'exempted'
         ) {
             $completionState = 'completed';
-            $source = 'main_table';
         } elseif ($result === 'fail') {
             $completionState = 'failed';
-            $source = 'main_table';
         } elseif ($isCurrentSemester) {
             $completionState = 'in_progress';
-            $source = 'main_table';
         } else {
             $completionState = 'remaining';
-            $source = 'main_table';
         }
 
         $fact = [
@@ -678,7 +691,9 @@ $prerequisites =
             'result' => $result,
             'is_current_semester' => $isCurrentSemester,
             'completion_state' => $completionState,
-            'source' => $source,
+            'source' => $section,
+            'semester_code' => preg_match('/(?:^|\|)\s*(\d{5})\s*(?=\||$)/', $line, $term)
+                ? $term[1] : null,
             'source_conflict' => false,
         ];
 
@@ -700,59 +715,48 @@ $prerequisites =
                 !== $completionState
             );
 
-        /*
-         * The dedicated Incomplete Courses section is treated as the more
-         * specific source when it conflicts with the general course table.
-         */
-        if ($source === 'incomplete_courses') {
-            if ($fact['prerequisite_codes'] === []) {
-                $fact['prerequisite_codes'] =
-                    $existing['prerequisite_codes'];
-            }
-
-            if ($fact['credit_hours'] === null) {
-                $fact['credit_hours'] =
-                    $existing['credit_hours'];
-            }
-
-            if ($fact['course_name'] === '') {
-                $fact['course_name'] = $existing['course_name'];
-            }
-
-            $fact['source_conflict'] =
-                $hasConflict
-                || !empty($existing['source_conflict']);
-
-            $facts[$courseCode] = $fact;
-        } else {
-            /*
-             * Preserve any useful data missing from the first observation.
-             */
-            if (
-                $facts[$courseCode]['prerequisite_codes'] === []
-                && $prerequisites !== []
-            ) {
-                $facts[$courseCode]['prerequisite_codes'] =
-                    $prerequisites;
-            }
-
-            if (
-                $facts[$courseCode]['credit_hours'] === null
-                && $creditHours !== null
-            ) {
-                $facts[$courseCode]['credit_hours'] =
-                    $creditHours;
-            }
-
-            $facts[$courseCode]['source_conflict'] =
-                $hasConflict
-                || !empty($existing['source_conflict']);
+        // History alone cannot establish plan eligibility. Preserve a recorded
+        // completion over a failure, flagging conflicts for academic review.
+        // Compare semesters only within the same state, not as a GPA policy.
+        $winner = $existing;
+        $other = $fact;
+        if (courseAttemptRank($fact) > courseAttemptRank($existing)) {
+            $winner = $fact;
+            $other = $existing;
         }
+
+        if ($other['source'] !== 'out_of_plan') {
+            if ($winner['prerequisite_codes'] === []) {
+                $winner['prerequisite_codes'] = $other['prerequisite_codes'];
+            }
+            $winner['credit_hours'] ??= $other['credit_hours'];
+            if ($winner['course_name'] === '') {
+                $winner['course_name'] = $other['course_name'];
+            }
+        }
+        $winner['source_conflict'] = $existing['source_conflict'] || $hasConflict;
+        $facts[$courseCode] = $winner;
     }
 
     return $facts;
 }
 
+
+/** Compare attempts without relying on PDF row order. */
+function courseAttemptRank(array $attempt): array
+{
+    return [
+        $attempt['source'] !== 'out_of_plan',
+        match ($attempt['completion_state']) {
+            'completed' => 3,
+            'in_progress' => 2,
+            'failed' => 1,
+            default => 0,
+        },
+        (int) $attempt['semester_code'],
+        $attempt['source'] === 'main_table',
+    ];
+}
 
 /**
  * Deterministic checks applied to the model's suggestions.
@@ -813,7 +817,7 @@ function validateRecommendations(
         /*
          * Rule 1: the course must really exist in the uploaded PDF.
          */
-        if ($fact === null) {
+        if ($fact === null || ($fact['source'] ?? null) === 'out_of_plan') {
             $rejection =
                 'Course is not part of the uploaded academic record.';
         }
@@ -848,7 +852,9 @@ function validateRecommendations(
                     $deterministicFacts[$prerequisiteCode] ?? null;
 
                 $prerequisiteState =
-                    $prerequisite['completion_state'] ?? null;
+                    ($prerequisite['source'] ?? null) === 'out_of_plan'
+                        ? null
+                        : ($prerequisite['completion_state'] ?? null);
 
                 if ($prerequisiteState === 'in_progress') {
                     $conditionalOn[] = $prerequisiteCode;
@@ -1062,6 +1068,9 @@ function mergeCourseWithDeterministicFacts(
      * the student has no recorded mark for that course.
      */
     $course['mark'] = $fact['mark'];
+    if (isset($fact['semester_code']) || !empty($fact['source_conflict'])) {
+        $course['semester_code'] = $fact['semester_code'] ?? null;
+    }
 
     $course['result'] =
         $fact['result'];
@@ -1187,12 +1196,11 @@ function normaliseSummary(array $summary): array
  *     (also a single label whose value sits on the next row)
  *
  * A figure that is found twice with different values is ambiguous and is
- * left out. Anything not found stays null, and the caller falls back to
- * the model's value after checking it (see reconcileSummaryWithRecord).
+ * left out. An optional model value needs a matching field-specific alias.
  *
  * @return array<string, int|float|null>
  */
-function extractDeterministicSummary(string $rows): array
+function extractDeterministicSummary(string $rows, ?array $model = null): array
 {
     $labels = [
         'plan_hours' => '/^Plan\s*H(?:ou)?rs?\.?$/i',
@@ -1223,6 +1231,13 @@ function extractDeterministicSummary(string $rows): array
         return (int) $text;
     };
 
+    // Nonstandard labels may corroborate the same model field only.
+    $aliases = [
+        'remaining_hours' => '/^(?:Hours Left|Remaining Credit Hours)$/i',
+        'earned_hours' => '/^Total Earned Hours$/i',
+    ];
+    $official = [];
+    $alternative = [];
     $found = [];
     $ambiguous = [];
 
@@ -1268,7 +1283,9 @@ function extractDeterministicSummary(string $rows): array
             $labelText = rtrim($labelText, " :=\t");
 
             foreach ($labels as $field => $pattern) {
-                if (!preg_match($pattern, $labelText)) {
+                $isOfficial = preg_match($pattern, $labelText);
+                if (!$isOfficial && ($model === null || !isset($aliases[$field])
+                    || !preg_match($aliases[$field], $labelText))) {
                     continue;
                 }
 
@@ -1279,7 +1296,7 @@ function extractDeterministicSummary(string $rows): array
                 } else {
                     // The PDF may place the colon in its own fragment: Remain Hrs | : | 48.
                     $valueIndex = $index + 1;
-                    if (($columns[$valueIndex] ?? null) === ':') {
+                    while (($columns[$valueIndex] ?? null) === ':') {
                         $valueIndex++;
                     }
 
@@ -1288,6 +1305,13 @@ function extractDeterministicSummary(string $rows): array
                     }
                 }
 
+                if (!$isOfficial) {
+                    if ($value !== null) {
+                        $alternative[$field][(string) $value] = $value;
+                    }
+                    break;
+                }
+                $official[$field] = true;
                 if ($value !== null) {
                     $record($field, $value);
                 } else {
@@ -1322,6 +1346,11 @@ function extractDeterministicSummary(string $rows): array
 
     foreach (array_keys($labels) as $field) {
         $summary[$field] = $found[$field] ?? null;
+        if (!isset($official[$field]) && isset($model[$field])
+            && count($alternative[$field] ?? []) === 1
+            && isset($alternative[$field][(string) $model[$field]])) {
+            $summary[$field] = $model[$field];
+        }
     }
 
     return $summary;
@@ -1331,44 +1360,13 @@ function extractDeterministicSummary(string $rows): array
  * Make the summary figures trustworthy.
  *
  * A figure read directly from the PDF always wins over the model's.
- * A figure only the model supplied is kept only if that exact number is
- * printed somewhere in the record outside the course rows; otherwise it
- * was invented or mis-derived, and is dropped so the interface shows it
- * as missing instead of presenting a wrong official number.
- *
- * @param  array<string, mixed>  $summary  Output of normaliseSummary().
- * @return array<string, mixed>
+ * A supported alias can corroborate only its own field. Otherwise
+ * missing or ambiguous values stay null, even if printed elsewhere.
  */
 function reconcileSummaryWithRecord(array $summary, string $rows): array
 {
-    $deterministic = extractDeterministicSummary($rows);
-
-    $printedNumbers = [];
-
-    foreach (preg_split('/\R/u', $rows) ?: [] as $line) {
-        if (preg_match('/^\s*A?\d{7}\s*\|/i', $line)) {
-            continue;
-        }
-
-        if (preg_match_all('/(?<![\d.])\d+(?:\.\d+)?(?![\d.])/', $line, $matches)) {
-            foreach ($matches[0] as $number) {
-                $printedNumbers[(string) (float) $number] = true;
-            }
-        }
-    }
-
-    foreach ($deterministic as $field => $value) {
-        if ($value !== null) {
-            $summary[$field] = $value;
-            continue;
-        }
-
-        if (
-            $summary[$field] !== null
-            && !isset($printedNumbers[(string) (float) $summary[$field]])
-        ) {
-            $summary[$field] = null;
-        }
+    foreach (extractDeterministicSummary($rows, $summary) as $field => $value) {
+        $summary[$field] = $value;
     }
 
     return $summary;
@@ -1399,7 +1397,10 @@ function analyzeAcademicRecord(
     $rows = extractAcademicRecordRows($pdfPath);
 
     $deterministicFacts =
-        extractDeterministicCourseFacts($rows);
+        array_filter(
+            extractDeterministicCourseFacts($rows),
+            static fn (array $row): bool => $row['source'] !== 'out_of_plan'
+        );
 
     if ($deterministicFacts === []) {
         throw new RuntimeException(
@@ -1467,8 +1468,8 @@ function analyzeAcademicRecord(
 
         $courseCode = $course['course_code'];
 
-        /* Duplicate codes would break the unique key; keep the first. */
-        if (isset($coursesByCode[$courseCode])) {
+        /* Store only courses in the parsed plan, once per code. */
+        if (isset($coursesByCode[$courseCode]) || !isset($deterministicFacts[$courseCode])) {
             continue;
         }
 

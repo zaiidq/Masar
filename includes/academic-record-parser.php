@@ -81,19 +81,22 @@ function extractAcademicRecordRows(string $pdfPath): string
             $x = (float) $matrix[4];
             $y = (float) $matrix[5];
 
-            /* Round Y into buckets so near-identical baselines merge. */
-            $rowKey = (string) round($y / $rowTolerance);
-
-            $rows[$rowKey][] = [
-                'x' => $x,
-                'text' => $text,
-            ];
+            $rows[] = ['x' => $x, 'y' => $y, 'text' => $text];
         }
 
-        /* PDF Y grows upwards, so sort descending to read top to bottom. */
-        krsort($rows, SORT_NUMERIC);
+        // Compare to the topmost fragment of each row, not a fixed grid.
+        usort($rows, static fn ($a, $b) => $b['y'] <=> $a['y']);
+        $groups = [];
+        $top = null;
+        foreach ($rows as $fragment) {
+            if ($top === null || $top - $fragment['y'] >= $rowTolerance) {
+                $top = $fragment['y'];
+                $groups[] = [];
+            }
+            $groups[array_key_last($groups)][] = $fragment;
+        }
 
-        foreach ($rows as $fragments) {
+        foreach ($groups as $fragments) {
             usort(
                 $fragments,
                 static fn (array $a, array $b): int => $a['x'] <=> $b['x']
@@ -155,7 +158,7 @@ function redactAcademicRecordText(string $text): string
         . 'University\s+Requirement|Faculty\s+Requirement|'
         . 'Major\s+Requirement|Supportive\s+Requirement|'
         . 'Orientation\s+Requirement|Course\s+(?:Code|Name)'
-        . ')|^\d{7}\s*\|/i';
+        . ')|^A?\d{7}\s*\|/i';
 
     $replacements = [
         '/(Student\s*Id\s*\|?\s*:?).*/i' =>
